@@ -1,0 +1,517 @@
+# =========================================================
+# Krona HTML contaminant analysis for 8 samples
+# Author: DK and Chat GPT
+#
+# What this does:
+# 1) Reads all 8 Krona HTML files from a folder
+# 2) Extracts sample IDs automatically EX:(DK-QT-01 ... DK-QT-08)
+# 3) Maps extraction method ***Import to Change:Qiagen vs TRIzol)
+# 4) Pulls read counts for contaminant genera directly from Krona HTML
+# 5) Pulls read counts for selected gut-associated genera
+# 6) Calculates:
+#       - contaminant burden (% of total Krona reads)
+#       - gut-associated burden (% of total Krona reads)
+#       - gut:contaminant ratio
+# 7) Makes summary plots
+# 8) Runs Wilcoxon tests
+# 9) Saves tables and figures
+# =========================================================
+
+# -----------------------------
+# 1. Load packages
+# -----------------------------
+library(xml2)
+library(dplyr)
+library(stringr)
+library(purrr)
+library(tidyr)
+library(ggplot2)
+library(readr)
+library(scales)
+
+# -----------------------------
+# 2. Set folder containing Krona HTML files
+# -----------------------------
+# CHANGE THIS if your files are somewhere else
+html_dir <- "C:/Users/Documents"
+
+# Optional check
+getwd()
+list.files(html_dir)
+
+# -----------------------------
+# 3. Find the 8 Krona HTML files
+# -----------------------------
+# This pattern looks for files ending in DK-QT-01.html ... DK-QT-08.html
+html_files <- list.files(
+  path = html_dir,
+  pattern = "DK-QT-0[1-8]\\.html$",
+  full.names = TRUE
+)
+
+print(html_files)
+
+# Safety check
+if (length(html_files) == 0) {
+  stop("No Krona HTML files found. Check html_dir and file names.")
+}
+
+# -----------------------------
+# 4. Define sample metadata
+# -----------------------------
+metadata <- tibble(
+  sample = c("DK-QT-01", "DK-QT-02", "DK-QT-03", "DK-QT-04",
+             "DK-QT-05", "DK-QT-06", "DK-QT-07", "DK-QT-08"),
+  method = c("Qiagen", "Qiagen", "Qiagen", "Qiagen",
+             "TRIzol", "TRIzol", "TRIzol", "TRIzol")
+)
+
+# -----------------------------
+# 5. Define taxa sets
+# -----------------------------
+# Conservative likely contaminants based on your Krona review
+contaminant_genera <- c(
+  "Methylobacterium",
+  "Reyranella",
+  "Bradyrhizobium",
+  "Sphingomonas"
+)
+
+# Selected gut-associated genera you’ve been discussing
+gut_genera <- c(
+  "Roseburia",
+  "Kineothrix",
+  "Butyrivibrio",
+  "Simiaoa",
+  "Eisenbergiella",
+  "Muribaculum",
+  "Faecalibaculum",
+  "Turicibacter",
+  "Ruminococcus",
+  "Flavonifractor",
+  "Lawsonibacter",
+  "Marvinbryantia"
+)
+
+# -----------------------------
+# 6. Helper functions
+# -----------------------------
+
+# Extract sample ID from filename
+get_sample_id <- function(file_path) {
+  sample_id <- str_extract(basename(file_path), "DK-QT-[0-9]+")
+  return(sample_id)
+}
+
+# Read Krona HTML
+read_krona <- function(file_path) {
+  read_html(file_path)
+}
+
+# Extract total reads from the top Krona node: <node name="all">
+get_total_reads <- function(doc) {
+  total_node <- xml_find_first(doc, "//node[@name='all']/magnitude/val")
+  if (inherits(total_node, "xml_missing") || length(total_node) == 0) {
+    return(NA_real_)
+  }
+  as.numeric(xml_text(total_node))
+}
+
+# Extract read count for a genus by summing all exact matches of that genus node name
+# This is robust if the same genus appears more than once in the tree
+get_taxon_reads <- function(doc, taxon_name) {
+  xpath_query <- paste0("//node[@name='", taxon_name, "']/magnitude/val")
+  nodes <- xml_find_all(doc, xpath_query)
+
+  if (length(nodes) == 0) {
+    return(0)
+  }
+
+  sum(as.numeric(xml_text(nodes)), na.rm = TRUE)
+}
+
+# Pull a table of reads for a set of taxa from one HTML file
+extract_taxa_table <- function(file_path, taxa_vector, category_name) {
+  doc <- read_krona(file_path)
+  sample_id <- get_sample_id(file_path)
+  total_reads <- get_total_reads(doc)
+
+  tibble(
+    file = basename(file_path),
+    sample = sample_id,
+    category = category_name,
+    taxon_name = taxa_vector,
+    reads = map_dbl(taxa_vector, ~ get_taxon_reads(doc, .x)),
+    total_reads = total_reads
+  ) %>%
+    mutate(percent_total = 100 * reads / total_reads)
+}
+
+# -----------------------------
+# 7. Extract contaminant and gut taxa from all 8 HTML files
+# -----------------------------
+contaminant_long <- map_dfr(
+  html_files,
+  ~ extract_taxa_table(.x, contaminant_genera, "contaminant")
+)
+
+gut_long <- map_dfr(
+  html_files,
+  ~ extract_taxa_table(.x, gut_genera, "gut")
+)
+
+# Combine into one long table
+krona_taxa_long <- bind_rows(contaminant_long, gut_long) %>%
+  left_join(metadata, by = "sample")
+
+print(krona_taxa_long)
+
+# -----------------------------
+# 8. Summarize per-sample burden
+# -----------------------------
+krona_summary <- krona_taxa_long %>%
+  group_by(sample, method, category, total_reads) %>%
+  summarise(
+    reads = sum(reads, na.rm = TRUE),
+    percent_total = sum(percent_total, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  pivot_wider(
+    names_from = category,
+    values_from = c(reads, percent_total),
+    values_fill = 0
+  ) %>%
+  mutate(
+    gut_to_contam_ratio_reads = ifelse(reads_contaminant > 0,
+                                       reads_gut / reads_contaminant,
+                                       NA_real_),
+    gut_to_contam_ratio_percent = ifelse(percent_total_contaminant > 0,
+                                         percent_total_gut / percent_total_contaminant,
+                                         NA_real_)
+  )
+
+print(krona_summary)
+
+# -----------------------------
+# 9. Method-level summaries
+# -----------------------------
+krona_method_summary <- krona_summary %>%
+  group_by(method) %>%
+  summarise(
+    mean_contaminant_percent = mean(percent_total_contaminant, na.rm = TRUE),
+    sd_contaminant_percent = sd(percent_total_contaminant, na.rm = TRUE),
+    se_contaminant_percent = sd_contaminant_percent / sqrt(n()),
+
+    mean_gut_percent = mean(percent_total_gut, na.rm = TRUE),
+    sd_gut_percent = sd(percent_total_gut, na.rm = TRUE),
+    se_gut_percent = sd_gut_percent / sqrt(n()),
+
+    mean_gut_to_contam_ratio = mean(gut_to_contam_ratio_percent, na.rm = TRUE),
+    sd_gut_to_contam_ratio = sd(gut_to_contam_ratio_percent, na.rm = TRUE),
+    se_gut_to_contam_ratio = sd_gut_to_contam_ratio / sqrt(n()),
+    .groups = "drop"
+  )
+
+print(krona_method_summary)
+
+# -----------------------------
+# 10. Stats
+# -----------------------------
+# With n = 4 vs 4, Wilcoxon is a sensible default
+contam_test <- wilcox.test(
+  percent_total_contaminant ~ method,
+  data = krona_summary,
+  exact = FALSE
+)
+
+gut_test <- wilcox.test(
+  percent_total_gut ~ method,
+  data = krona_summary,
+  exact = FALSE
+)
+
+ratio_test <- wilcox.test(
+  gut_to_contam_ratio_percent ~ method,
+  data = krona_summary,
+  exact = FALSE
+)
+
+print(contam_test)
+print(gut_test)
+print(ratio_test)
+
+stats_table <- tibble(
+  analysis = c("Contaminant burden", "Gut-associated burden", "Gut:contaminant ratio"),
+  test = "Wilcoxon rank-sum",
+  p_value = c(contam_test$p.value, gut_test$p.value, ratio_test$p.value)
+)
+
+print(stats_table)
+
+# -----------------------------
+# 11. Figure 1: Contaminant burden
+# -----------------------------
+p_contam <- ggplot(
+  krona_summary,
+  aes(x = method, y = percent_total_contaminant, fill = method)
+) +
+  geom_boxplot(width = 0.5, alpha = 0.7, outlier.shape = NA) +
+  geom_jitter(
+    width = 0.08,
+    size = 3,
+    shape = 21,
+    fill = "white",
+    color = "black"
+  ) +
+  scale_fill_manual(values = c("Qiagen" = "#4C78A8", "TRIzol" = "#E07A5F")) +
+  labs(
+    title = "Contaminant burden by extraction method",
+    subtitle = "Methylobacterium + Reyranella + Bradyrhizobium + Sphingomonas",
+    x = "Extraction method",
+    y = "Relative abundance of likely contaminants (%)"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    legend.position = "none"
+  )
+
+print(p_contam)
+
+# -----------------------------
+# 12. Figure 2: Gut-associated burden
+# -----------------------------
+p_gut <- ggplot(
+  krona_summary,
+  aes(x = method, y = percent_total_gut, fill = method)
+) +
+  geom_boxplot(width = 0.5, alpha = 0.7, outlier.shape = NA) +
+  geom_jitter(
+    width = 0.08,
+    size = 3,
+    shape = 21,
+    fill = "white",
+    color = "black"
+  ) +
+  scale_fill_manual(values = c("Qiagen" = "#4C78A8", "TRIzol" = "#E07A5F")) +
+  labs(
+    title = "Gut-associated taxa burden by extraction method",
+    subtitle = "Selected anaerobic gut-associated genera",
+    x = "Extraction method",
+    y = "Relative abundance of selected gut taxa (%)"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    legend.position = "none"
+  )
+
+print(p_gut)
+
+# -----------------------------
+# 13. Figure 3: Gut-to-contaminant ratio
+# -----------------------------
+p_ratio <- ggplot(
+  krona_summary,
+  aes(x = method, y = gut_to_contam_ratio_percent, fill = method)
+) +
+  geom_boxplot(width = 0.5, alpha = 0.7, outlier.shape = NA) +
+  geom_jitter(
+    width = 0.08,
+    size = 3,
+    shape = 21,
+    fill = "white",
+    color = "black"
+  ) +
+  scale_fill_manual(values = c("Qiagen" = "#4C78A8", "TRIzol" = "#E07A5F")) +
+  labs(
+    title = "Gut-to-contaminant signal ratio by extraction method",
+    subtitle = "Higher values indicate stronger gut signal relative to likely contaminants",
+    x = "Extraction method",
+    y = "Gut taxa / contaminant taxa ratio"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    legend.position = "none"
+  )
+
+print(p_ratio)
+
+# -----------------------------
+# 14. Optional: taxon-level comparison plot
+# -----------------------------
+taxon_method_summary <- krona_taxa_long %>%
+  group_by(category, taxon_name, method) %>%
+  summarise(
+    mean_percent = mean(percent_total, na.rm = TRUE),
+    sd_percent = sd(percent_total, na.rm = TRUE),
+    n = n(),
+    se_percent = sd_percent / sqrt(n()),
+    .groups = "drop"
+  )
+
+p_taxa_compare <- ggplot(
+  taxon_method_summary,
+  aes(x = mean_percent, y = taxon_name, fill = method)
+) +
+  geom_col(
+    position = position_dodge(width = 0.78),
+    width = 0.68,
+    color = "black",
+    linewidth = 0.25
+  ) +
+  geom_errorbar(
+    aes(
+      xmin = pmax(mean_percent - se_percent, 0),
+      xmax = mean_percent + se_percent
+    ),
+    position = position_dodge(width = 0.78),
+    width = 0.18,
+    linewidth = 0.45,
+    orientation = "y"
+  ) +
+  facet_wrap(~ category, scales = "free_y") +
+  scale_fill_manual(values = c("Qiagen" = "#4C78A8", "TRIzol" = "#E07A5F")) +
+  scale_x_continuous(labels = function(x) paste0(round(x, 1), "%")) +
+  labs(
+    title = "Krona-derived taxon comparison by extraction method",
+    subtitle = "Mean relative abundance ± SE across 4 Qiagen and 4 TRIzol samples",
+    x = "Relative abundance of Krona reads (%)",
+    y = "Taxon",
+    fill = "Method"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank(),
+    legend.position = "top"
+  )
+
+print(p_taxa_compare)
+
+# -----------------------------
+# 15. Save outputs
+# -----------------------------
+write_csv(krona_taxa_long, "Krona_Taxa_Long_All8Samples.csv")
+write_csv(krona_summary, "Krona_Contaminant_Gut_Summary_PerSample.csv")
+write_csv(krona_method_summary, "Krona_Contaminant_Gut_Summary_ByMethod.csv")
+write_csv(stats_table, "Krona_Contaminant_Gut_Wilcoxon_Stats.csv")
+
+ggsave("Krona_Contaminant_Burden_Qiagen_vs_TRIzol.png", p_contam, width = 6, height = 5, dpi = 300)
+ggsave("Krona_Gut_Burden_Qiagen_vs_TRIzol.png", p_gut, width = 6, height = 5, dpi = 300)
+ggsave("Krona_GutToContaminant_Ratio_Qiagen_vs_TRIzol.png", p_ratio, width = 6.5, height = 5, dpi = 300)
+ggsave("Krona_TaxonLevel_Qiagen_vs_TRIzol.png", p_taxa_compare, width = 10, height = 7, dpi = 300)
+
+print("Done! Krona HTML files were parsed and all tables/figures were saved.")
+
+# =========================================================
+# FIGURE: Gut signal vs contaminant signal
+# Upgraded version with quadrant lines and "best zone"
+# =========================================================
+
+library(ggrepel)
+
+# Calculate reference lines from all samples
+mean_contam <- mean(krona_summary$percent_total_contaminant, na.rm = TRUE)
+mean_gut <- mean(krona_summary$percent_total_gut, na.rm = TRUE)
+
+# Plot limits for shaded region
+x_max <- max(krona_summary$percent_total_contaminant, na.rm = TRUE) * 1.08
+y_max <- max(krona_summary$percent_total_gut, na.rm = TRUE) * 1.08
+
+p_gut_vs_contam <- ggplot(
+  krona_summary,
+  aes(
+    x = percent_total_contaminant,
+    y = percent_total_gut,
+    color = method
+  )
+) +
+  # Shade the "best" quadrant: low contaminant, high gut signal
+  annotate(
+    "rect",
+    xmin = 0,
+    xmax = mean_contam,
+    ymin = mean_gut,
+    ymax = y_max,
+    fill = "#d9f2d9",
+    alpha = 0.35
+  ) +
+  # Reference lines
+  geom_vline(
+    xintercept = mean_contam,
+    linetype = "dashed",
+    linewidth = 0.6,
+    color = "grey35"
+  ) +
+  geom_hline(
+    yintercept = mean_gut,
+    linetype = "dashed",
+    linewidth = 0.6,
+    color = "grey35"
+  ) +
+  # Points
+  geom_point(
+    size = 4.2,
+    shape = 21,
+    fill = "white",
+    stroke = 1.1
+  ) +
+  # Labels
+  geom_text_repel(
+    aes(label = sample),
+    size = 4,
+    box.padding = 0.35,
+    point.padding = 0.3,
+    max.overlaps = 20,
+    show.legend = FALSE
+  ) +
+  # Optional annotation for the best quadrant
+  annotate(
+    "text",
+    x = mean_contam * 0.5,
+    y = mean_gut + (y_max - mean_gut) * 0.93,
+    label = "Higher gut signal /\nLower contaminant signal",
+    size = 4,
+    fontface = "bold",
+    color = "darkgreen"
+  ) +
+  scale_color_manual(
+    values = c(
+      "Qiagen" = "#4C78A8",
+      "TRIzol" = "#E07A5F"
+    )
+  ) +
+  scale_x_continuous(
+    expand = expansion(mult = c(0.03, 0.05))
+  ) +
+  scale_y_continuous(
+    expand = expansion(mult = c(0.03, 0.05))
+  ) +
+  labs(
+    title = "Gut-associated signal versus contaminant signal",
+    subtitle = "Upper-left quadrant indicates cleaner, more biologically relevant microbiome profiles",
+    x = "Likely contaminant abundance (%)",
+    y = "Gut-associated taxa abundance (%)",
+    color = "Method"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    plot.subtitle = element_text(size = 11),
+    panel.grid.minor = element_blank(),
+    legend.position = "top",
+    legend.title = element_text(face = "bold")
+  )
+
+print(p_gut_vs_contam)
+
+ggsave(
+  "Krona_GutSignal_vs_ContaminantSignal_Quadrants.png",
+  p_gut_vs_contam,
+  width = 7.5,
+  height = 6.2,
+  dpi = 300
+)
